@@ -1,0 +1,150 @@
+# FolderWatcher — AI-readable project summary
+
+## What this project does
+
+FolderWatcher is a self-contained Python plugin (single file: `FolderWatcher.py`) that watches one or more directories for filesystem changes and fires a user-supplied callback. It is designed for **RAG (Retrieval-Augmented Generation) pipelines** where documents must be re-indexed whenever they are added, modified, or deleted. It wraps the `watchdog` library with production-quality debouncing, deduplication, noise filtering, macOS atomic-save handling, and multi-path support.
+
+Supports: **macOS** and **Linux**. Requires: **Python 3.10+**, **watchdog >= 4.0.0**.
+
+---
+
+## Install
+
+```bash
+pip install -r requirements.txt   # dependency only
+pip install .                      # installs package + CLI command
+```
+
+---
+
+## Minimal integration (quickstart.py)
+
+```python
+import sys
+from pathlib import Path
+from FolderWatcher import FolderWatcher
+
+def my_function(changed: list[tuple[str, Path]]) -> None:
+    for event_type, path in changed:
+        print(f"{event_type}: {path}")
+
+folder = sys.argv[1] if len(sys.argv) > 1 else "."
+FolderWatcher(path=folder, callback=my_function, return_mode="files").run_forever()
+```
+
+Run: `python3 quickstart.py /your/folder`
+
+---
+
+## Core API
+
+### Class: `FolderWatcher`
+
+```python
+FolderWatcher(
+    path="/path/to/watch",                  # str | Path | list[str | Path]
+    callback=my_function,                   # Callable — receives payload
+    recursive=True,                         # watch subdirectories (default True)
+    extensions=[".pdf", ".md", ".txt"],     # None = all files (default None)
+    debounce=1.0,                           # seconds quiet before firing (default 1.0)
+    return_mode="files",                    # "files" | "folder" | "message" (default "files")
+)
+```
+
+Methods: `.start()` · `.stop()` · `.run_forever()`  
+Context manager supported: `with FolderWatcher(...) as w: ...`
+
+### Convenience function: `watch()`
+
+```python
+from FolderWatcher import watch
+watch("/path", callback=my_fn, return_mode="message")  # calls run_forever()
+```
+
+---
+
+## Return modes
+
+| `return_mode` | Callback argument type | Example value |
+|---|---|---|
+| `"files"` | `list[tuple[str, Path]]` | `[("modified", Path("/docs/a.pdf")), ("deleted", Path("/docs/b.txt"))]` |
+| `"folder"` | `Path` or `list[Path]` | `Path("/data/docs")` |
+| `"message"` | `str` | `"Folder updated: /data/docs — 1 created, 2 modified"` |
+
+---
+
+## Event types (in `"files"` mode tuples)
+
+- `"created"` — new file appeared and exists on disk
+- `"modified"` — file content changed (atomic-save patterns normalised here)
+- `"deleted"` — file was permanently removed
+- `"moved"` — file was renamed or moved within the watched tree
+
+---
+
+## RAG pipeline example
+
+```python
+from pathlib import Path
+from FolderWatcher import FolderWatcher
+
+def on_change(changed: list[tuple[str, Path]]) -> None:
+    for event_type, path in changed:
+        if event_type in ("created", "modified"):
+            pass  # vector_store.upsert(path)
+        elif event_type == "deleted":
+            pass  # vector_store.delete(path)
+
+FolderWatcher(
+    path=["/data/documents", "/data/reports"],
+    callback=on_change,
+    recursive=True,
+    extensions=[".pdf", ".md", ".txt", ".docx"],
+    debounce=1.0,
+    return_mode="files",
+).run_forever()
+```
+
+---
+
+## Run in background (macOS)
+
+```bash
+nohup python3 quickstart.py /your/folder > watcher.log 2>&1 &
+```
+
+For always-on (starts at login), use launchd — see README.md.
+
+---
+
+## Key behaviours
+
+1. **Existence verification** — created/modified events where file doesn't exist are dropped; deleted events where file still exists are dropped (handles macOS atomic saves).
+2. **Re-verification at fire time** — if a deleted file now exists when callback fires, it is reclassified as `modified`.
+3. **Debounce** — timer resets on every new event; callback fires only after `debounce` seconds of quiet.
+4. **Deduplication** — events fingerprinted as `(path, mtime_ns, event_type)`; duplicates within `debounce * 2` seconds are dropped.
+5. **File stability** — polls `st_size` every 0.2s until two consecutive reads match (max 5s) before adding to pending.
+6. **Folder deletion** — per-file events inside a deleted directory are suppressed; the directory itself is reported.
+7. **Noise filtering** — silently ignores `.DS_Store`, `._*`, `~$*`, `.~lock.*`, `.sb-*`, `.tmp`, `.swp`, `*~`, `Thumbs.db`, `desktop.ini`, `4913`.
+8. **Priority** — same file, multiple events in one window: `deleted (4) > created (3) > moved (2) > modified (1)`.
+
+---
+
+## File structure
+
+```
+FolderWatcher.py   — self-contained plugin (~530 lines)
+quickstart.py       — minimal integration example
+requirements.txt    — watchdog>=4.0.0
+pyproject.toml      — package + CLI entry (folder-watcher command)
+README.md           — full human-readable documentation
+llms.txt            — this file
+```
+
+## CLI (after `pip install .`)
+
+```bash
+folder-watcher /path/to/watch
+folder-watcher /path/to/watch message
+folder-watcher /path/to/watch files 0.5
+```
