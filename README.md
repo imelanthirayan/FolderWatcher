@@ -1,24 +1,59 @@
-# FolderWatcher
+<div align="center">
 
-> A lightweight, production-ready Python plugin that watches one or more folders for real-time filesystem changes built for **RAG pipelines**, document ingestion systems, and any workflow that needs to react when files are added, modified, or deleted.
+# 📁👀 FolderWatcher
+
+### *Your folders, but they finally text you back.*
+
+**A tiny, battle-tested Python plugin that watches your folders and fires a callback the instant a file is born, changed, or vanishes.**
+
+Built for **RAG pipelines**, document ingestion, and any workflow that hates stale data.
+
+![Python](https://img.shields.io/badge/python-3.10+-blue)
+![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)
+![Dependency](https://img.shields.io/badge/deps-just%20watchdog-green)
+![License](https://img.shields.io/badge/license-MIT-brightgreen)
+
+</div>
 
 ---
 
-## Why This Exists
+## ⚡ 30-Second Taste
 
-### The RAG Synchronisation Problem
+```python
+from FolderWatcher import FolderWatcher
 
-In **Retrieval-Augmented Generation (RAG)** systems, your vector store is only as fresh as your source documents. Every time a file is added, updated, or deleted on disk, your embeddings go stale:
+def on_change(changed):
+    for event, path in changed:
+        print(f"{event}: {path}")
+
+FolderWatcher("/my/docs", callback=on_change).run_forever()
+```
+
+```text
+created:  /my/docs/notes.txt
+modified: /my/docs/report.pdf
+deleted:  /my/docs/old.md
+```
+
+That's it. No polling loops, no cron jobs, no cleanup. Just changes → your code. 🎯
+
+---
+
+## 🤔 Why Should You Care?
+
+### The RAG Staleness Trap
+
+Your vector store is only as fresh as the files behind it. Edit one PDF and suddenly your LLM is quoting yesterday's news:
 
 ```
 User edits report.pdf
         │
         ▼
-  Vector store still has    ←── Problem: LLM retrieves
+  Vector store still has    ←── 😬 LLM retrieves
   old chunks from report.pdf     outdated context
 ```
 
-Manually re-indexing on a schedule wastes compute and introduces lag. What you actually need is **event-driven re-indexing** — trigger the pipeline only when something really changed:
+Re-indexing everything on a timer? That's burning compute to fix a problem you didn't have to create. What you *actually* want is **event-driven re-indexing** — touch the pipeline only when something truly changed:
 
 ```
 User edits report.pdf
@@ -27,101 +62,49 @@ User edits report.pdf
   FolderWatcher detects change
         │
         ▼
-  Your callback: re-embed only report.pdf  ←── Fast, cheap, accurate
+  Your callback: re-embed ONLY report.pdf  ←── ⚡ fast, 💸 cheap, 🎯 accurate
         │
         ▼
-  Vector store updated                     ←── LLM retrieves fresh context
+  Vector store updated                     ←── ✅ LLM retrieves fresh context
 ```
 
-FolderWatcher was built exactly for this: reliable, low-noise, event-driven file detection with macOS/Linux production support.
+FolderWatcher exists for exactly this: **reliable, low-noise, event-driven detection** you can trust in production.
 
 ---
 
-## Features
+## ✨ What Makes It Nice
 
-| Feature | Detail |
-|---|---|
-| **Multi-path watching** | Watch one folder or a list of folders with a single instance |
-| **Recursive or flat** | Optionally descend into subdirectories |
-| **Extension filtering** | Only react to `.pdf`, `.md`, `.txt`, etc. |
-| **Debouncing** | Collapses rapid OS event bursts into one clean callback |
-| **Deduplication** | Fingerprints events by `(path, mtime, event_type)` — no double-fires |
-| **Filesystem-state verification** | Validates existence at event time — immune to macOS atomic-save noise |
-| **File stability check** | Waits for writes to finish before reporting |
-| **Folder deletion awareness** | Suppresses per-file noise when a whole directory is deleted |
-| **OS noise filtering** | Ignores `.DS_Store`, `~$`, `.sb-*`, `.swp`, resource forks, and more |
-| **Three return modes** | `"files"`, `"folder"`, or `"message"` |
-| **Graceful shutdown** | Ctrl+C safe; context-manager and `run_forever()` support |
-| **Low CPU** | Timer + observer threads only; main loop sleeps |
-
----
-
-## Architecture
-
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                         Your Application                            │
-│                                                                     │
-│   FolderWatcher(["/docs", "/data"], callback=on_change, ...)        │
-└────────────────────────────┬────────────────────────────────────────┘
-                             │  .start()
-                             ▼
-┌─────────────────────────────────────────────────────────────────────┐
-│               watchdog Observer  (background thread)                │
-│                                                                     │
-│   /docs  ──┐                                                        │
-│            ├──► _DebouncedHandler                                   │
-│   /data  ──┘                                                        │
-└────────────────────────────┬────────────────────────────────────────┘
-                             │  raw OS events (FSEvents / inotify)
-                             ▼
-┌─────────────────────────────────────────────────────────────────────┐
-│                       _DebouncedHandler                             │
-│                                                                     │
-│   on_created / on_modified / on_deleted / on_moved                  │
-│          │                                                          │
-│          ▼                                                          │
-│   ① Ignore?  .DS_Store · .swp · ~$ · .sb-* · …     ──► drop       │
-│          │                                                          │
-│   ② Inside a deleted directory?                     ──► drop       │
-│          │                                                          │
-│   ③ Extension allowed?                              ──► drop       │
-│          │                                                          │
-│   ④ Verify filesystem state at event time                          │
-│       created / modified: path does not exist       ──► drop       │
-│       deleted:            path still exists         ──► drop       │
-│          │                                                          │
-│   ⑤ Duplicate? (path + mtime_ns + event_type)       ──► drop      │
-│          │                                                          │
-│   ⑥ File stable? (size unchanged across two polls)  ──► drop      │
-│          │                                                          │
-│   ⑦ Add to pending  { path → highest-priority event_type }        │
-│          │                                                          │
-│   ⑧ Reset debounce timer  ◄── resets on every new event           │
-│                                                                     │
-│          │  (quiet for `debounce` seconds)                          │
-│          ▼                                                          │
-│   ⑨ _fire()                                                        │
-│       • Re-verify: deleted path exists now? → reclassify modified  │
-│       • Format payload by return_mode                               │
-│       • callback(payload)                                           │
-└─────────────────────────────────────────────────────────────────────┘
-```
+| | Feature | What you get |
+|---|---|---|
+| 🗂️ | **Multi-path watching** | One instance, many folders |
+| 🌲 | **Recursive or flat** | Descend into subdirs, or don't |
+| 🔎 | **Extension filtering** | React only to `.pdf`, `.md`, `.txt`… |
+| ⏱️ | **Debouncing** | Collapses OS event bursts into one clean call |
+| 🧬 | **Deduplication** | Fingerprints `(path, mtime, event)` — no double-fires |
+| 🛡️ | **State verification** | Immune to macOS atomic-save noise |
+| 🧊 | **Stability check** | Waits for the write to *finish* before firing |
+| 🗑️ | **Deletion awareness** | Kills per-file spam when a whole folder is nuked |
+| 🔇 | **Noise filtering** | Ignores `.DS_Store`, `~$`, `.swp`, resource forks & friends |
+| 🎛️ | **Three payload modes** | `"files"`, `"folder"`, or `"message"` |
+| 🧯 | **Graceful shutdown** | Ctrl+C safe, context-manager friendly |
+| 🪶 | **Featherweight** | Two threads, main loop sleeps — CPU barely notices |
 
 ---
 
-## Installation
+## 📦 Install
 
 ```bash
-pip install -r requirements.txt   # dependency only
-pip install .                     # installs package + CLI command
+pip install -r requirements.txt   # just watchdog
+pip install .                     # adds the package + `folder-watcher` CLI
 ```
+
+Requirements: **Python 3.10+**, macOS or Linux, and [`watchdog`](https://pypi.org/project/watchdog/) ≥ 4.0.0.
 
 ---
 
-## Quick Start
+## 🚀 Quick Start
 
-Copy `quickstart.py` into your project — it's the minimal integration pattern:
+Grab `quickstart.py` — it's the whole integration in a nutshell:
 
 ```python
 import sys
@@ -130,31 +113,22 @@ from FolderWatcher import FolderWatcher
 
 
 def my_function(changed: list[tuple[str, Path]]) -> None:
-    """Replace this with your own logic."""
+    """Swap in your own logic here."""
     for event_type, path in changed:
         print(f"{event_type}: {path}")
 
 
 folder = sys.argv[1] if len(sys.argv) > 1 else "."
-
 FolderWatcher(path=folder, callback=my_function, return_mode="files").run_forever()
 ```
 
-Run it:
 ```bash
 python3 quickstart.py /path/to/watch
 ```
 
-Output example:
-```
-modified: /path/to/watch/report.pdf
-created:  /path/to/watch/notes.txt
-deleted:  /path/to/watch/old.md
-```
-
 ---
 
-## RAG Pipeline Example
+## 🧠 The RAG Pipeline Money Shot
 
 ```python
 from pathlib import Path
@@ -170,7 +144,7 @@ def on_docs_changed(changed: list[tuple[str, Path]]) -> None:
             # your_vector_store.delete(path)
 
 FolderWatcher(
-    path=["/data/documents", "/data/reports"],  # watch multiple folders
+    path=["/data/documents", "/data/reports"],   # watch many at once
     callback=on_docs_changed,
     recursive=True,
     extensions=[".pdf", ".md", ".txt", ".docx"],
@@ -179,17 +153,51 @@ FolderWatcher(
 ).run_forever()
 ```
 
+Only touched files get re-embedded. Your GPU thanks you. 💚
+
 ---
 
-## Run in the Background (macOS)
+## 🎨 Pick Your Payload Style
 
-**Quick — current session:**
-```bash
-nohup python3 quickstart.py /your/folder > watcher.log 2>&1 &
-echo $!   # save this PID to stop later
+Same watcher, three flavors of callback data — choose whatever your code likes best:
+
+| Mode | You receive | Example |
+|---|---|---|
+| `"files"` | `list[tuple[str, Path]]` | `[("modified", Path("/docs/a.pdf"))]` |
+| `"folder"` | `Path` or `list[Path]` | `Path("/data/documents")` |
+| `"message"` | `str` | `"Folder updated: /docs — 1 created, 2 modified"` |
+
+---
+
+## 🧩 Other Ways to Wire It In
+
+```python
+# Context manager — auto-stops when the block ends
+with FolderWatcher("/path/to/watch", callback=on_change):
+    time.sleep(60)
+
+# Manual start / stop
+watcher = FolderWatcher("/path/to/watch", callback=on_change)
+watcher.start()
+# ... your app runs ...
+watcher.stop()
+
+# One-liner convenience helper
+from FolderWatcher import watch
+watch("/path/to/watch", lambda msg: print(msg), return_mode="message")
 ```
 
-**Always-on — starts at login (launchd):**
+---
+
+## 🖥️ Run It in the Background (macOS)
+
+**Right now, this session:**
+```bash
+nohup python3 quickstart.py /your/folder > watcher.log 2>&1 &
+echo $!   # save this PID to stop it later
+```
+
+**Forever, from login (launchd):**
 ```bash
 cat > ~/Library/LaunchAgents/com.folderwatcher.plist << EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -213,27 +221,7 @@ launchctl load ~/Library/LaunchAgents/com.folderwatcher.plist
 
 ---
 
-## Other Usage Patterns
-
-```python
-# Context manager — auto-stops after the block
-with FolderWatcher("/path/to/watch", callback=on_change):
-    time.sleep(60)
-
-# Manual start / stop
-watcher = FolderWatcher("/path/to/watch", callback=on_change)
-watcher.start()
-# ... run your app ...
-watcher.stop()
-
-# One-liner convenience function
-from FolderWatcher import watch
-watch("/path/to/watch", lambda msg: print(msg), return_mode="message")
-```
-
----
-
-## CLI Command
+## ⌨️ CLI in One Line
 
 After `pip install .`:
 ```bash
@@ -244,38 +232,47 @@ folder-watcher /path/to/watch files 0.5   # 0.5s debounce
 
 ---
 
-## API Reference
+## 🔬 Under the Hood
+
+FolderWatcher wraps `watchdog` and runs every raw OS event through a gauntlet before it ever reaches you:
+
+```
+raw OS event (FSEvents / inotify)
+        │
+        ▼
+  ① Ignore junk?  .DS_Store · .swp · ~$ · .sb-* · …    ──► drop
+  ② Inside a deleted directory?                        ──► drop
+  ③ Extension allowed?                                 ──► drop
+  ④ Verify filesystem state at event time              ──► drop
+  ⑤ Duplicate? (path + mtime_ns + event_type)          ──► drop
+  ⑥ File stable? (size unchanged across two polls)     ──► drop
+  ⑦ Add to pending  { path → highest-priority event }
+  ⑧ Reset debounce timer  ◄── resets on every new event
+        │  (quiet for `debounce` seconds)
+        ▼
+  ⑨ _fire() → format payload → your callback  ✅
+```
+
+Result: **clean, deduplicated, verified events** — not a firehose of OS noise.
+
+---
+
+## 📖 API Reference
 
 ### `FolderWatcher(path, callback, *, recursive, extensions, debounce, return_mode)`
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `path` | `str \| Path \| list[str \| Path]` | required | One or more directories to watch |
-| `callback` | `Callable` | required | Called on change; receives payload based on `return_mode` |
+| `callback` | `Callable` | required | Fired on change; payload shaped by `return_mode` |
 | `recursive` | `bool` | `True` | Watch subdirectories |
 | `extensions` | `list[str] \| None` | `None` | Filter by extension, e.g. `[".pdf", ".md"]`. `None` = all |
-| `debounce` | `float` | `1.0` | Seconds of quiet after last event before callback fires |
+| `debounce` | `float` | `1.0` | Seconds of quiet after the last event before firing |
 | `return_mode` | `str` | `"files"` | Shape of the callback payload |
 
-#### Return modes
+**Event types:** `"created"` · `"modified"` · `"deleted"` · `"moved"`
 
-| Mode | Callback receives | Example |
-|---|---|---|
-| `"files"` | `list[tuple[str, Path]]` | `[("modified", Path("/docs/a.pdf")), ("deleted", Path("/docs/b.txt"))]` |
-| `"folder"` | `Path` or `list[Path]` | `Path("/data/documents")` |
-| `"message"` | `str` | `"Folder updated: /docs — 1 created, 2 modified"` |
-
-#### Event types
-
-| Value | Meaning |
-|---|---|
-| `"created"` | New file appeared |
-| `"modified"` | File content changed |
-| `"deleted"` | File was permanently removed |
-| `"moved"` | File was renamed or moved |
-
-#### Methods
-
+**Methods:**
 ```python
 watcher.start()        # start background observer (non-blocking)
 watcher.stop()         # stop and join
@@ -284,11 +281,11 @@ watcher.run_forever()  # start + block until Ctrl+C
 
 ---
 
-## Noise Filtering
+## 🔇 Noise It Silently Swallows
 
-Silently ignored regardless of extension filters:
+Ignored no matter your extension filters:
 
-| Pattern | Example | Reason |
+| Pattern | Example | Why |
 |---|---|---|
 | `.DS_Store` | `.DS_Store` | macOS Finder metadata |
 | `._*` prefix | `._myfile.txt` | macOS resource forks |
@@ -300,11 +297,11 @@ Silently ignored regardless of extension filters:
 
 ---
 
-## Project Structure
+## 🗺️ Project Structure
 
 ```
 FolderWatcher/
-├── FolderWatcher.py   # self-contained plugin — copy or import this
+├── FolderWatcher.py    # self-contained plugin — copy or import this
 ├── quickstart.py       # minimal integration example
 ├── requirements.txt    # watchdog>=4.0.0
 ├── pyproject.toml      # package metadata + CLI entry point
@@ -314,14 +311,58 @@ FolderWatcher/
 
 ---
 
-## Requirements
+## ❓ FAQ
 
-- Python **3.10+**
-- [`watchdog`](https://pypi.org/project/watchdog/) ≥ 4.0.0
-- macOS or Linux
+<details>
+<summary><strong>Does it work on Windows?</strong></summary>
+
+Designed and tested for **macOS and Linux**. Windows noise files (`Thumbs.db`, `desktop.ini`) are filtered out, but Windows is not a supported target.
+</details>
+
+<details>
+<summary><strong>How do I watch multiple folders?</strong></summary>
+
+Pass a list to `path`, e.g. `FolderWatcher(["/a", "/b"], callback=cb)`.
+</details>
+
+<details>
+<summary><strong>How do I only react to certain file types?</strong></summary>
+
+Set `extensions=[".pdf", ".md"]`. Everything else is ignored. Omit it to watch all files.
+</details>
+
+<details>
+<summary><strong>Will I get called before a big file finishes writing?</strong></summary>
+
+No. The file-stability check waits until the size stops changing (up to 5s) before reporting — so you never touch a half-written file.
+</details>
+
+<details>
+<summary><strong>How do I reduce chattiness on bursty writes?</strong></summary>
+
+Increase `debounce` (in seconds). Rapid event bursts collapse into a single callback after that much quiet.
+</details>
+
+<details>
+<summary><strong>How do I run it without blocking?</strong></summary>
+
+Use `.start()` / `.stop()` instead of `run_forever()`, or the `with FolderWatcher(...)` context manager.
+</details>
+
+<details>
+<summary><strong>What does the callback receive?</strong></summary>
+
+Depends on `return_mode`: a list of `(event_type, Path)` tuples (`"files"`), a `Path`/list of roots (`"folder"`), or a summary string (`"message"`).
+</details>
 
 ---
 
-## License
+<div align="center">
 
-MIT
+**Built for people who'd rather ship features than babysit file timestamps.**
+
+Give it a folder. Give it a callback. Go build something. 🚀
+
+*MIT licensed — take it, fork it, ship it.*
+
+</div>
